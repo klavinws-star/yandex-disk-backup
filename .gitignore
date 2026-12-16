@@ -1,0 +1,15 @@
+# Runtime data and credentials
+/rclone.conf
+/rclone.exe
+/rclone-download.zip
+/portable/
+/archives/
+/test-output/
+/test-source/
+/test-output-first/
+/*.log
+/*.partial
+/*.zip
+/*.7z
+*.token
+.env
