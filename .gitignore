@@ -19,3 +19,6 @@
 /cloudvault.lock
 /cloudvault-state.json
 /test-custom-destination/
+
+/fast-export/
+/test-fast-export/
