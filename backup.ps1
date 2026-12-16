@@ -1,12 +1,19 @@
-param([string]$Remote='ydisk:',[switch]$Test,[switch]$InventoryOnly)
+param([string]$Remote='ydisk:',[switch]$Test,[switch]$InventoryOnly,[string]$Destination)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $OutputEncoding=[Console]::OutputEncoding
 $base=$PSScriptRoot
 $rc=Join-Path $base 'rclone.exe'
 $cfg=Join-Path $base 'rclone.conf'
-$out=if($Test){Join-Path $base 'test-output'}else{Join-Path $base 'archives'}
+$out=if($Destination){[IO.Path]::GetFullPath($Destination)}elseif($Test){Join-Path $base 'test-output'}else{Join-Path $base 'archives'}
 New-Item -ItemType Directory -Force $out | Out-Null
+$lock=[IO.File]::Open((Join-Path $out 'cloudvault.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+$sourceBytes=0L;$totalParts=0;$doneParts=0
+function State([string]$phase,[string]$message='') {
+  $data=[ordered]@{Phase=$phase;Message=$message;SourceBytes=$sourceBytes;TotalParts=$totalParts;CompletedParts=$doneParts;Updated=(Get-Date).ToString('o')}
+  [IO.File]::WriteAllText((Join-Path $out 'cloudvault-state.json'),($data|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+}
+try {
 $inv=Join-Path $out 'inventory.json'
 $reserve=5GB
 $target=2GB
@@ -39,16 +46,19 @@ function Copy-Inventory {
   $null=Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 | ConvertFrom-Json
   Move-Item -LiteralPath $tmp -Destination $inv
 }
+State 'inventory'
 if(!(Test-Path -LiteralPath $inv)){Copy-Inventory}
 $all=Get-Content -LiteralPath $inv -Raw -Encoding UTF8 | ConvertFrom-Json
 $files=@($all | Where-Object {!$_.IsDir})
 $dirs=@($all | Where-Object {$_.IsDir})
-$sum=($files | Measure-Object Size -Sum).Sum
+$sum=[long]($files | Measure-Object Size -Sum).Sum
+$sourceBytes=$sum
 Write-Host ('Files: {0}; directories: {1}; source: {2:N2} GiB; free: {3:N2} GiB' -f $files.Count,$dirs.Count,($sum/1GB),((Get-Free)/1GB))
 $stats=@($files | Group-Object { [IO.Path]::GetExtension($_.Path).ToLowerInvariant() } | ForEach-Object { [pscustomobject]@{Extension=$_.Name;Files=$_.Count;Bytes=($_.Group | Measure-Object Size -Sum).Sum} } | Sort-Object Bytes -Descending)
 $stats | Export-Csv (Join-Path $out 'extensions.csv') -NoTypeInformation -Encoding UTF8
 $stats | Select-Object -First 15 Extension,Files,@{N='GiB';E={[math]::Round($_.Bytes/1GB,2)}} | Format-Table -AutoSize
-if($InventoryOnly){return}
+if($InventoryOnly){State 'estimate';return}
+if($sourceBytes -gt ((Get-Free)-$reserve) -and !(Test-Path (Join-Path $out 'completed.txt'))){Write-Warning 'Source exceeds available space without compression. Backup may stop before completion.'}
 foreach($item in $all){
   if([string]::IsNullOrWhiteSpace($item.Path) -or $item.Path -match '(^/|\\|:|(^|/)\.\.?(/|$))'){throw 'Unsafe or unsupported ZIP entry path in inventory'}
 }
@@ -72,6 +82,9 @@ if($batch.Count){$groups.Add($batch.ToArray())}
 $manifest=Join-Path $out 'completed.txt'
 $completed=@{}
 if(Test-Path $manifest){Get-Content $manifest | ForEach-Object {$completed[$_]=1}}
+$totalParts=$groups.Count
+$doneParts=@($completed.Keys | Where-Object {Test-Path -LiteralPath (Join-Path $out $_) -PathType Leaf}).Count
+State 'download'
 $buffer=New-Object byte[] (1024*1024)
 $remotePrefix=if($Remote.EndsWith(':') -or $Remote.EndsWith('/')){$Remote}else{$Remote+'/'}
 for($i=0;$i -lt $groups.Count;$i++){
@@ -126,6 +139,8 @@ for($i=0;$i -lt $groups.Count;$i++){
     Move-Item -LiteralPath $tmp -Destination $final
     Add-Content -LiteralPath $manifest -Value $name -Encoding ASCII
     $completed[$name]=1
+    $doneParts=@($completed.Keys | Where-Object {Test-Path -LiteralPath (Join-Path $out $_) -PathType Leaf}).Count
+    State 'download'
   } catch {
     if($archive){$archive.Dispose();$archive=$null}
     if(Test-Path -LiteralPath $tmp){Remove-Item -LiteralPath $tmp -Force}
@@ -135,4 +150,6 @@ for($i=0;$i -lt $groups.Count;$i++){
   }
 }
 Write-Host "Completed archives: $($completed.Count)/$($groups.Count)"
-if($completed.Count -eq $groups.Count){Write-Host 'All listed files and directories archived.'}else{Write-Warning 'Backup is NOT complete.'}
+if($doneParts -eq $totalParts){State 'complete';Write-Host 'All listed files and directories archived.'}else{State 'incomplete';Write-Warning 'Backup is NOT complete.'}
+
+}catch{State 'error' $_.Exception.Message;throw}finally{$lock.Dispose()}

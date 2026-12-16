@@ -13,3 +13,9 @@
 /*.7z
 *.token
 .env
+
+/preferences.json
+/*.arkhangel.bak
+/cloudvault.lock
+/cloudvault-state.json
+/test-custom-destination/
